@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Cointopay — Crypto and Fiat Payments for WooCommerce
  * Description: Extends WooCommerce with crypto payments gateway.
- * Version: 1.5.0
+ * Version: 1.5.1
  * Author: Cointopay
  * @package  WooCommerce
  * @author   Cointopay <info@cointopay.com>
