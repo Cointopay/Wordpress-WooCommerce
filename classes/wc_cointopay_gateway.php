@@ -14,6 +14,12 @@ if ( class_exists('WC_Cointopay_Gateway') ) {
 }
 
 class WC_Cointopay_Gateway extends WC_Payment_Gateway {
+
+	/**
+	 * Maximum allowed shortfall between the order total and the paid amount (15%). No upper limit.
+	 */
+	const CTP_AMOUNT_TOLERANCE = 0.15;
+
 	/**
 	 * Define Cointopay Class constructor
 	 **/
@@ -264,6 +270,49 @@ class WC_Cointopay_Gateway extends WC_Payment_Gateway {
 
 
 	/**
+	 * Render the standard failure page and stop execution.
+	 *
+	 * @param string $message Message shown to the customer.
+	 *
+	 * @return void
+	 */
+	private function cointopay_render_failure( $message ) {
+		get_header();
+
+		echo '<div class="container" style="text-align: center;">
+				<div><div><br><br>
+				<h2 style="color:#ff0000">Failure!</h2>
+				<img style="margin:auto;" src="' . esc_url(WC_Cointopay_Payments::plugin_url() . '/assets/images/fail.png') . '">
+				<p style="font-size:20px;color:#5C5C5C;">' . esc_html($message) . '</p>
+				<a href="' . esc_url(site_url()) . '" style="background-color:#ff0000;border:none;color:white;padding:15px 32px;text-decoration:none;display:inline-block;font-size:16px;">Back</a>
+				<br><br>
+				</div></div></div>';
+
+		get_footer();
+		exit;
+	}
+
+
+	/**
+	 * Mark an order as declined for fraud. An order that is already paid
+	 * (processing/completed) is not downgraded; it only gets a note so the
+	 * merchant can review it.
+	 *
+	 * @param WC_Order $order Order.
+	 * @param string   $note  Order note.
+	 *
+	 * @return void
+	 */
+	private function cointopay_flag_fraud( $order, $note ) {
+		if ( $order->has_status( array( 'processing', 'completed' ) ) ) {
+			$order->add_order_note( $note );
+		} else {
+			$order->update_status( 'failed', $note );
+		}
+	}
+
+
+	/**
 	 * Check for valid Cointopay server callback
 	 *
 	 * @return string
@@ -384,6 +433,69 @@ class WC_Cointopay_Gateway extends WC_Payment_Gateway {
 
 				get_footer();
 				exit;
+			}
+
+			/*
+			 * Mandatory check 1: currency.
+			 * The currency Cointopay priced the transaction in must match the store currency.
+			 * A missing currency is treated as a mismatch.
+			 */
+			$store_currency = strtoupper( (string) get_woocommerce_currency() );
+			$txn_currency   = strtoupper( trim( (string) ( $transactionData['data']['inputCurrency'] ?? $transactionData['data']['inputCurrency'] ?? '' ) ) );
+
+			if ( '' === $txn_currency || $txn_currency !== $store_currency ) {
+				$this->cointopay_flag_fraud(
+					$order,
+					sprintf(
+						/* translators: 1: transaction currency, 2: store currency, 3: transaction ID */
+						__( 'Cointopay: payment declined (FRAUD). Currency mismatch: transaction currency "%1$s", store currency "%2$s". TransactionID: %3$s', 'wc-cointopay-com' ),
+						'' === $txn_currency ? 'missing' : $txn_currency,
+						$store_currency,
+						$ordtransactionid
+					)
+				);
+				$this->cointopay_render_failure( __( 'Payment declined: Amount and/or Currency mismatch.', 'wc-cointopay-com' ) );
+			}
+
+			/*
+			 * Mandatory check 2: amount.
+			 * The paid amount must not be more than 15% below the order total.
+			 * Paying more than the order total is always accepted.
+			 * A missing or non-numeric amount is treated as a failed check.
+			 */
+			$order_total = (float) $order->get_total();
+			$raw_amount  = $transactionData['data']['Amount'] ?? $transactionData['data']['Amount'] ?? null;
+
+			if ( null === $raw_amount || ! is_numeric( $raw_amount ) ) {
+				$this->cointopay_flag_fraud(
+					$order,
+					sprintf(
+						/* translators: 1: transaction ID */
+						__( 'Cointopay: payment declined (FRAUD). Transaction amount missing or invalid. TransactionID: %1$s', 'wc-cointopay-com' ),
+						$ordtransactionid
+					)
+				);
+				$this->cointopay_render_failure( __( 'Payment declined: Amount and/or Currency mismatch.', 'wc-cointopay-com' ) );
+			}
+
+			$paid_amount    = (float) $raw_amount;
+			$minimum_amount = round( $order_total * ( 1 - self::CTP_AMOUNT_TOLERANCE ), 8 );
+
+			// Paid amount must be at least 85% of the order total. Overpayment is accepted.
+			if ( $paid_amount < $minimum_amount ) {
+				$this->cointopay_flag_fraud(
+					$order,
+					sprintf(
+						/* translators: 1: paid amount, 2: order total, 3: minimum accepted amount, 4: currency, 5: transaction ID */
+						__( 'Cointopay: payment declined (FRAUD). Paid %1$s is more than 15%% below order total %2$s (minimum %3$s) %4$s. TransactionID: %5$s', 'wc-cointopay-com' ),
+						$paid_amount,
+						$order_total,
+						$minimum_amount,
+						$store_currency,
+						$ordtransactionid
+					)
+				);
+				$this->cointopay_render_failure( __( 'Payment declined: Amount and/or Currency mismatch.', 'wc-cointopay-com' ) );
 			}
 		}//end if
 		
