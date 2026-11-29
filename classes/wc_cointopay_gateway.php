@@ -464,7 +464,7 @@ class WC_Cointopay_Gateway extends WC_Payment_Gateway {
 			 * A missing or non-numeric amount is treated as a failed check.
 			 */
 			$order_total = (float) $order->get_total();
-			$raw_amount  = $transactionData['data']['Amount'] ?? $transactionData['data']['Amount'] ?? null;
+			$raw_amount  = $transactionData['data']['OriginalAmount'] ?? $transactionData['data']['OriginalAmount'] ?? null;
 
 			if ( null === $raw_amount || ! is_numeric( $raw_amount ) ) {
 				$this->cointopay_flag_fraud(
