@@ -238,7 +238,8 @@ class WC_Cointopay_Gateway extends WC_Payment_Gateway {
 				'Amount'                => number_format((float) $order->get_total(), 8, '.', ''),
 				'AltCoinID'             => sanitize_text_field($this->altcoinid),
 				'output'                => 'json',
-				'inputCurrency'         => get_woocommerce_currency(),
+				// Order currency, so multi-currency plugins send the currency the customer checked out in.
+				'inputCurrency'         => $order->get_currency() ?: get_woocommerce_currency(),
 				'CustomerReferenceNr'   => sanitize_text_field($orderid . '-' . $order->get_order_number()),
 				'returnurl'             => esc_url_raw($this->get_return_url($order)),
 				'transactionconfirmurl' => esc_url_raw(site_url('/?wc-api=Cointopay')),
@@ -247,19 +248,36 @@ class WC_Cointopay_Gateway extends WC_Payment_Gateway {
 		);
 		$url       = 'https://app.cointopay.com/MerchantAPI?Checkout=true';
 		$response  = wp_safe_remote_post($url, $params);
-		if (( false === is_wp_error($response) ) && ( 200 === $response['response']['code'] ) && ( 'OK' === $response['response']['message'] )) {
-			$results = json_decode($response['body']);
-			return array(
-				'result'   => 'success',
-				'redirect' => $results->shortURL . "?crypto=1",
-			);
-		} elseif (isset($response['body'])) {
-			$results = json_decode($response['body']);
-			if (is_string($results)) {
-				wc_add_notice( $response['body'], 'error' );
-				return;
+
+		// Request failed (timeout, DNS, SSL, blocked host...): $response is a WP_Error, not an array.
+		if ( is_wp_error( $response ) ) {
+			wc_get_logger()->error( 'Cointopay checkout request failed: ' . $response->get_error_message(), array( 'source' => 'cointopay' ) );
+			wc_add_notice( __( 'Could not connect to Cointopay. Please try again in a moment.', 'wc-cointopay-com' ), 'error' );
+			return array( 'result' => 'failure' );
+		}
+
+		$code = (int) wp_remote_retrieve_response_code( $response );
+		$body = wp_remote_retrieve_body( $response );
+
+		if ( 200 === $code ) {
+			$results = json_decode( $body );
+			if ( is_object( $results ) && ! empty( $results->shortURL ) ) {
+				return array(
+					'result'   => 'success',
+					'redirect' => $results->shortURL . '?crypto=1',
+				);
 			}
 		}
+
+		// Cointopay returned an error (it usually sends the error text as a JSON string).
+		$results = json_decode( $body );
+		if ( is_string( $results ) && '' !== $results ) {
+			wc_add_notice( esc_html( $results ), 'error' );
+		} else {
+			wc_get_logger()->error( 'Cointopay checkout unexpected response (HTTP ' . $code . '): ' . $body, array( 'source' => 'cointopay' ) );
+			wc_add_notice( __( 'Cointopay payment could not be started. Please try again.', 'wc-cointopay-com' ), 'error' );
+		}
+		return array( 'result' => 'failure' );
 
 	}//end process_payment()
 	
@@ -437,20 +455,22 @@ class WC_Cointopay_Gateway extends WC_Payment_Gateway {
 
 			/*
 			 * Mandatory check 1: currency.
-			 * The currency Cointopay priced the transaction in must match the store currency.
+			 * The currency Cointopay priced the transaction in must match the ORDER currency.
+			 * With a multi-currency plugin the order is saved in the currency the customer
+			 * paid in, so the order currency is used (falls back to the store currency).
 			 * A missing currency is treated as a mismatch.
 			 */
-			$store_currency = strtoupper( (string) get_woocommerce_currency() );
-			$txn_currency   = strtoupper( trim( (string) ( $transactionData['data']['inputCurrency'] ?? $transactionData['data']['inputCurrency'] ?? '' ) ) );
+			$order_currency = strtoupper( (string) ( $order->get_currency() ?: get_woocommerce_currency() ) );
+			$txn_currency   = strtoupper( trim( (string) ( $transactionData['data']['inputCurrency'] ?? '' ) ) );
 
-			if ( '' === $txn_currency || $txn_currency !== $store_currency ) {
+			if ( '' === $txn_currency || $txn_currency !== $order_currency ) {
 				$this->cointopay_flag_fraud(
 					$order,
 					sprintf(
-						/* translators: 1: transaction currency, 2: store currency, 3: transaction ID */
-						__( 'Cointopay: payment declined (FRAUD). Currency mismatch: transaction currency "%1$s", store currency "%2$s". TransactionID: %3$s', 'wc-cointopay-com' ),
+						/* translators: 1: transaction currency, 2: order currency, 3: transaction ID */
+						__( 'Cointopay: payment declined (FRAUD). Currency mismatch: transaction currency "%1$s", order currency "%2$s". TransactionID: %3$s', 'wc-cointopay-com' ),
 						'' === $txn_currency ? 'missing' : $txn_currency,
-						$store_currency,
+						$order_currency,
 						$ordtransactionid
 					)
 				);
@@ -464,7 +484,7 @@ class WC_Cointopay_Gateway extends WC_Payment_Gateway {
 			 * A missing or non-numeric amount is treated as a failed check.
 			 */
 			$order_total = (float) $order->get_total();
-			$raw_amount  = $transactionData['data']['OriginalAmount'] ?? $transactionData['data']['OriginalAmount'] ?? null;
+			$raw_amount  = $transactionData['data']['OriginalAmount'] ?? null;
 
 			if ( null === $raw_amount || ! is_numeric( $raw_amount ) ) {
 				$this->cointopay_flag_fraud(
@@ -491,7 +511,7 @@ class WC_Cointopay_Gateway extends WC_Payment_Gateway {
 						$paid_amount,
 						$order_total,
 						$minimum_amount,
-						$store_currency,
+						$order_currency,
 						$ordtransactionid
 					)
 				);
@@ -626,7 +646,22 @@ class WC_Cointopay_Gateway extends WC_Payment_Gateway {
 		$url = 'https://app.cointopay.com/v2REAPI?';
 
 		$response = wp_safe_remote_post($url, $params);
-		$results  = json_decode($response['body'], true);
+
+		if ( is_wp_error( $response ) ) {
+			return array(
+				'status_code' => 0,
+				'message'     => __( 'Could not verify the transaction with Cointopay. Please contact the store.', 'wc-cointopay-com' ),
+			);
+		}
+
+		$results = json_decode( wp_remote_retrieve_body( $response ), true );
+
+		if ( ! is_array( $results ) ) {
+			return array(
+				'status_code' => 0,
+				'message'     => __( 'Invalid response from Cointopay. Please contact the store.', 'wc-cointopay-com' ),
+			);
+		}
 
 		return $results;
 
